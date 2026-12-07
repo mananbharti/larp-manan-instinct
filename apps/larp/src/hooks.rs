@@ -1339,6 +1339,138 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// (local, 2026-12-06) Measuring, with `LARP_GLOBAL_TABLE_TIMES=1`: the block whose table a thread
+/// is rewriting under the lock (its index plus one); and since the last line: first binds, their
+/// time under the lock (ns), binds that waited for the lock while another block than theirs was
+/// rewritten and their wait (ns), those that waited for their own block and their wait (ns),
+/// binds inside a bind of a block not yet written, the highest block bound.
+static GLOBAL_TABLE_HOLDING: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_TABLE_TIMES: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// (local, 2026-12-06) A lock a block, in place of the one lock over all: a thread waits only for
+/// the rewrite of the block it binds. Measured in the world (46 fps, 39 first binds a frame): the
+/// one lock was held 3.4 ms a frame, and of the 3.3 ms a frame threads stood waiting for it,
+/// 2.8 ms were for another block than the one they bound, all in the frame's first
+/// milliseconds, where every recording thread begins by binding its pass's blocks.
+/// `LARP_GLOBAL_TABLE_LOCK=one` keeps the one lock.
+static GLOBAL_TABLE_BLOCK_LOCKS: [std::sync::Mutex<()>; 128] = [const { std::sync::Mutex::new(()) }; 128];
+thread_local! {
+    /// The blocks whose locks this thread holds (a block's setter may bind another block).
+    static GLOBAL_TABLE_HELD: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn global_table_by_block() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let one = std::env::var("LARP_GLOBAL_TABLE_LOCK").is_ok_and(|v| v.trim() == "one");
+        tracing::info!(
+            "global tables: {}",
+            if one { "one lock over every block's rewrite (LARP_GLOBAL_TABLE_LOCK=one)" } else { "a lock a block" }
+        );
+        !one
+    })
+}
+
+/// [`global_table_bound`] for a block whose byte is not set, with a lock a block: one thread at
+/// a time in the function for this block; the others that bind it wait, find the byte set and
+/// bind the address alone. Threads that bind other blocks do not wait.
+///
+/// A bind inside a block's setter (none seen in play) takes the other block's lock too, and
+/// waits for it 2 ms at most: two threads that each held a block and waited for the other's
+/// would stand for good. Past that it goes on as the title does, with no lock.
+fn global_table_bound_block(original: extern "system" fn(u64, u64) -> u64, context: u64, block: u64, index: usize) -> u64 {
+    let (mine, inside) = GLOBAL_TABLE_HELD.with_borrow(|h| (h.contains(&index), !h.is_empty()));
+    // (Its own setter binds it again: as the title has it.)
+    if mine {
+        return original(context, block);
+    }
+    let times = global_table_times();
+    if times && inside {
+        GLOBAL_TABLE_TIMES[6].fetch_add(1, Ordering::Relaxed);
+    }
+    let lock = &GLOBAL_TABLE_BLOCK_LOCKS[index];
+    let began = times.then(std::time::Instant::now);
+    let held = match lock.try_lock() {
+        Ok(held) => Some(held),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            let held = if inside {
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(2);
+                loop {
+                    match lock.try_lock() {
+                        Ok(held) => break Some(held),
+                        Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                        Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() >= until => {
+                            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !SAID.swap(true, Ordering::Relaxed) {
+                                tracing::warn!(
+                                    "global tables: a bind inside a block's setter waited 2 ms for block {index}, which \
+                                     another thread rewrites; it goes on without the lock (said once)"
+                                );
+                            }
+                            break None;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => std::thread::yield_now(),
+                    }
+                }
+            } else {
+                Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
+            };
+            if let Some(began) = began {
+                GLOBAL_TABLE_TIMES[4].fetch_add(1, Ordering::Relaxed);
+                GLOBAL_TABLE_TIMES[5].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            held
+        }
+    };
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    GLOBAL_TABLE_HELD.with_borrow_mut(|h| h.push(index));
+    let under = times.then(std::time::Instant::now);
+    let result = original(context, block);
+    GLOBAL_TABLE_HELD.with_borrow_mut(|h| {
+        h.pop();
+    });
+    drop(held);
+    if let Some(under) = under {
+        GLOBAL_TABLE_TIMES[0].fetch_add(1, Ordering::Relaxed);
+        GLOBAL_TABLE_TIMES[1].fetch_add(under.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        GLOBAL_TABLE_TIMES[7].fetch_max(index as u64, Ordering::Relaxed);
+        global_table_times_say();
+    }
+    result
+}
+
+fn global_table_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_GLOBAL_TABLE_TIMES").is_some_and(|v| v != "0"))
+}
+
+/// Says the counts every 4096 first binds.
+fn global_table_times_say() {
+    static SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let t = &GLOBAL_TABLE_TIMES;
+    if t[0].load(Ordering::Relaxed) < 4096 {
+        return;
+    }
+    let Ok(mut since) = SINCE.try_lock() else { return };
+    let now = std::time::Instant::now();
+    let seconds = since.replace(now).map_or(0.0, |s| now.duration_since(s).as_secs_f64());
+    let c: [u64; 8] = std::array::from_fn(|i| t[i].swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "global tables (LARP_GLOBAL_TABLE_TIMES): in {seconds:.2} s {} first binds held the lock {:.1} ms in all; {} binds \
+         waited {:.1} ms while another block than theirs was rewritten, {} waited {:.1} ms for their own block; {} binds \
+         inside a bind of a block not yet written; the highest block bound {}",
+        c[0],
+        c[1] as f64 / 1e6,
+        c[2],
+        c[3] as f64 / 1e6,
+        c[4],
+        c[5] as f64 / 1e6,
+        c[6],
+        c[7],
+    );
+}
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
@@ -1369,9 +1501,21 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if global_table_by_block() && index < GLOBAL_TABLE_BLOCK_LOCKS.len() {
+        if written {
+            return original(context, block);
+        }
+        return global_table_bound_block(original, context, block, index);
+    }
+    let times = global_table_times();
+    if times && !written && GLOBAL_TABLE_INSIDE.get() {
+        GLOBAL_TABLE_TIMES[6].fetch_add(1, Ordering::Relaxed);
+    }
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
+    let began = times.then(std::time::Instant::now);
+    let other = GLOBAL_TABLE_HOLDING.load(Ordering::Relaxed);
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1384,14 +1528,29 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            let held = GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(began) = began {
+                let at = if other == index + 1 { 4 } else { 2 };
+                GLOBAL_TABLE_TIMES[at].fetch_add(1, Ordering::Relaxed);
+                GLOBAL_TABLE_TIMES[at + 1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            held
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     GLOBAL_TABLE_INSIDE.set(true);
+    GLOBAL_TABLE_HOLDING.store(index + 1, Ordering::Relaxed);
+    let under = times.then(std::time::Instant::now);
     let result = original(context, block);
+    GLOBAL_TABLE_HOLDING.store(0, Ordering::Relaxed);
     GLOBAL_TABLE_INSIDE.set(false);
     drop(held);
+    if let Some(under) = under {
+        GLOBAL_TABLE_TIMES[0].fetch_add(1, Ordering::Relaxed);
+        GLOBAL_TABLE_TIMES[1].fetch_add(under.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        GLOBAL_TABLE_TIMES[7].fetch_max(index as u64, Ordering::Relaxed);
+        global_table_times_say();
+    }
     result
 }
 
