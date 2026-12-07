@@ -3733,17 +3733,22 @@ mod depth_twin_tests {
     fn depth_twin_exists_before_the_first_uav_descriptor_or_copy() {
         use crate::descriptor::{View, host::HostHeap};
         use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence, ID3D12InfoQueue};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_CLEAR_FLAG_DEPTH, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DSV_DIMENSION_TEXTURE2D,
+            D3D12_FENCE_FLAG_NONE, D3D12_RANGE, ID3D12Fence, ID3D12InfoQueue,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
         use windows::core::Interface;
 
         fn depth(desc: ResourceDesc) -> Box<Resource> {
+            let clear = [desc.format, DEPTH.to_bits(), 0, 0, 0];
             new_resource(
                 desc,
                 HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 },
                 0,
                 Backing::Address(std::ptr::null_mut()),
                 4, // DEPTH_STENCIL_WRITE
-                std::ptr::null(),
+                std::ptr::from_ref(&clear).cast(),
                 &[],
             )
         }
@@ -3780,11 +3785,27 @@ mod depth_twin_tests {
         let list = host.new_list().expect("command list");
         const DEPTH_WRITE: u32 = 0x10;
         const UNORDERED: u32 = 0x8;
+        const COPY_SOURCE: u32 = 0x800;
+        const DEPTH: f32 = 0.375;
+        let depth_texture = &ordinary.copy.texture;
+        let dsv = host.dsv(
+            depth_texture,
+            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D32_FLOAT,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            }),
+        );
+        // SAFETY: a live DSV in the initial depth-write state.
+        unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, DEPTH, 0, None) };
         crate::barriers::title_transition(&list, this as usize, u32::MAX, DEPTH_WRITE, UNORDERED);
         let made = host_side(this, false).unwrap().twin.expect("backing published at first transition");
         assert!(made.through.is_none());
         assert_eq!(twin_resource(this).unwrap().as_raw(), made.colour.texture.as_raw());
         crate::barriers::title_transition(&list, this as usize, u32::MAX, UNORDERED, DEPTH_WRITE);
+        crate::barriers::title_transition(&list, this as usize, u32::MAX, DEPTH_WRITE, COPY_SOURCE);
+        let (readback, footprint) = crate::capture::read_back(&host.device, &list.list, depth_texture)
+            .expect("readback of depth contents after the round trip");
         list.close();
         // SAFETY: this test owns the list and waits for it before its
         // resources go out of scope. A null event blocks on the fence.
@@ -3793,6 +3814,15 @@ mod depth_twin_tests {
             host.run_own(&list.list, &fence, 1).expect("submit twin copies");
             fence.SetEventOnCompletion(1, HANDLE::default()).expect("wait for copies");
             host.device.GetDeviceRemovedReason().expect("device remains valid");
+            let mut ptr = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr)).expect("map completed readback");
+            let row_pitch = footprint.Footprint.RowPitch as usize;
+            for row in 0..footprint.Footprint.Height as usize {
+                let row = ptr.cast::<u8>().add(footprint.Offset as usize + row * row_pitch);
+                let pixels = std::slice::from_raw_parts(row.cast::<u32>(), footprint.Footprint.Width as usize);
+                assert!(pixels.iter().all(|&bits| bits == DEPTH.to_bits()));
+            }
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
         }
 
         let error = host.log_messages();
