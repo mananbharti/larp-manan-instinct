@@ -404,8 +404,12 @@ impl PackStore {
         let tmp = dir.join(format!("{PACK_FILE}.{}.{seq}.tmp", std::process::id()));
 
         let write_ok = {
-            let mapped = self.mapped.read().unwrap_or_else(|e| e.into_inner());
-            write_pack_file(&tmp, stamp, mapped.as_ref(), &snapshot)
+            // Merge against the pack as it is on disk now, not our first
+            // read of it: another process may have published entries since
+            // we mapped ours (#1108 review). The file is only ever replaced
+            // by a merge, so a fresh open sees at least what ours does.
+            let fresh = MappedPack::open(&target, stamp);
+            write_pack_file(&tmp, stamp, fresh.as_ref(), &snapshot)
         };
         if let Err(e) = write_ok {
             let _ = std::fs::remove_file(&tmp);
@@ -1206,5 +1210,43 @@ mod tests {
         assert!(disabled.get(&hash, false).is_none());
         disabled.flush();
         assert!(!scratch.0.join(PACK_FILE).exists());
+    }
+
+    /// Two processes sharing one cache directory, writing sequentially
+    /// (christopear's regression on #1108): a writer that mapped the pack
+    /// before the other published must not lose that publication. The final
+    /// assertion failed before `flush` merged against a fresh read of the
+    /// file. `LARP_TEST_REOPEN=1` is the passing control for the schedule.
+    #[test]
+    fn local_overlapping_writers() {
+        const CHILD_DIR: &str = "LARP_TEST_PACK_CHILD_DIR";
+        let shader = sample_translated(HwStage::Cs, b"sample");
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let child = PackStore::new(Some(dir.into()), Some([9; 32]), true);
+            assert!(child.get(&[1; 32], false).is_some());
+            child.put([2; 32], false, &shader);
+            child.flush();
+            return;
+        }
+        let scratch = Scratch::new();
+        let open = || PackStore::new(Some(scratch.0.clone()), Some([9; 32]), true);
+        let writer = open();
+        writer.put([1; 32], false, &shader);
+        writer.flush();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pipeline::pack::tests::local_overlapping_writers"])
+            .env(CHILD_DIR, &scratch.0)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(open().get(&[2; 32], false).is_some(), "child published its entry");
+        let writer = if std::env::var_os("LARP_TEST_REOPEN").is_some() { open() } else { writer };
+        writer.put([3; 32], false, &shader);
+        writer.flush();
+        drop(writer);
+        let reader = open();
+        assert!(reader.get(&[1; 32], false).is_some());
+        assert!(reader.get(&[3; 32], false).is_some());
+        assert!(reader.get(&[2; 32], false).is_some(), "earlier published addition lost");
     }
 }
