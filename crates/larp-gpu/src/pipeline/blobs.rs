@@ -466,6 +466,46 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// What [`pipeline`]'s creations on this thread did since the last
+    /// [`take_created`]: the slow-creation line's (`super::make`).
+    static CREATED: std::cell::RefCell<Option<Created>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The creations [`pipeline`] made on a thread since [`take_created`]: the
+/// last one's name on disk, kind and how (with its blob or compiled, and
+/// why), and the time in the driver's calls and reading entries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Created {
+    pub(crate) name: String,
+    pub(crate) kind: &'static str,
+    pub(crate) how: &'static str,
+    pub(crate) driver: Duration,
+    pub(crate) read: Duration,
+}
+
+/// Adds one creation to this thread's [`Created`].
+fn note_created(name: &str, kind: usize, how: &'static str, driver: Duration, read: Duration) {
+    CREATED.with(|c| {
+        let mut c = c.borrow_mut();
+        let c = c.get_or_insert_with(Created::default);
+        c.name.clear();
+        c.name.push_str(name);
+        c.kind = KINDS.get(kind).copied().unwrap_or("?");
+        c.how = how;
+        c.driver += driver;
+        c.read += read;
+    });
+}
+
+/// What [`pipeline`] created on this thread since the last call, if anything.
+pub(crate) fn take_created() -> Option<Created> {
+    CREATED.with(|c| c.borrow_mut().take())
+}
+
+/// Whether this thread is in [`in_play`]: a title thread making a pipeline it
+/// waits for.
+pub(crate) fn in_play_now() -> bool {
+    IN_PLAY_NOW.with(std::cell::Cell::get)
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -703,6 +743,7 @@ fn pipeline_in<T>(
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
+            let read_took = created - began;
             let made = {
                 let _call = call("load", name);
                 create(Some(&blob))
@@ -712,6 +753,7 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
+                    note_created(name, kind, "from its blob", driver, read_took);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -751,6 +793,11 @@ fn pipeline_in<T>(
             ("its blob damaged".to_owned(), true)
         }
     };
+    let how = match (found.as_str(), replace) {
+        ("no blob", _) => "compiled, no blob",
+        ("its blob damaged", _) => "compiled, its blob damaged",
+        _ => "compiled, its blob refused",
+    };
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
@@ -759,6 +806,7 @@ fn pipeline_in<T>(
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
+    note_created(name, kind, how, driver, Duration::ZERO);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
