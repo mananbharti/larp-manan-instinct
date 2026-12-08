@@ -142,7 +142,58 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
+    ///
+    /// A making that took [`SLOW_MAKE`] or more is said at info
+    /// ([`Pending::say_slow`]).
     fn make(&self) {
+        let began = Instant::now();
+        let _ = super::blobs::take_created();
+        self.make_timed();
+        let took = began.elapsed();
+        let created = super::blobs::take_created();
+        if took >= SLOW_MAKE
+            && let Some(created) = created
+            && says_slow(self.asked.load(Ordering::Relaxed) != u64::MAX || super::blobs::in_play_now())
+        {
+            self.say_slow(took, &created);
+        }
+    }
+
+    /// One making that took [`SLOW_MAKE`] or more, with what it was and why
+    /// it was not made before: its key and shaders, graphics or compute,
+    /// with its blob or compiled, the driver's milliseconds, the thread, and
+    /// whether a title thread made it while waiting, a draw had asked for it,
+    /// it was made at the load for its blob and released (`warmed`), and a
+    /// draw of an earlier run asked for it (`drawn_before`: kept resident
+    /// from the load unless the commit guard or `LARP_KEEP_DRAWN*=0`).
+    fn say_slow(&self, took: Duration, created: &super::blobs::Created) {
+        let compute = self.computes();
+        let thread = std::thread::current();
+        tracing::info!(
+            ms = took.as_millis() as u64,
+            driver_ms = created.driver.as_millis() as u64,
+            blob_read_ms = created.read.as_millis() as u64,
+            how = created.how,
+            kind = created.kind,
+            pso = %self.key,
+            blob = %created.name,
+            shaders = ?self.shaders,
+            quad = self.base.is_some(),
+            thread = crate::host::thread_id(),
+            thread_name = thread.name().unwrap_or("?"),
+            made_by_title_thread = super::blobs::in_play_now(),
+            asked = self.asked.load(Ordering::Relaxed) != u64::MAX,
+            warmed = self.warmed.load(Ordering::Relaxed),
+            drawn_before = !compute && drawn_before(&self.key),
+            kept_drawn = !compute && keep_drawn_pipeline(&self.key),
+            commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            holding = holding_input(),
+            frame = crate::frame::current(),
+            "pipeline: slow creation"
+        );
+    }
+
+    fn make_timed(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -324,6 +375,23 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// A pipeline making this long or longer is said ([`Pending::say_slow`]):
+/// the same threshold as a long wait ([`LONG_WAIT`]).
+const SLOW_MAKE: Duration = Duration::from_millis(250);
+
+/// Whether a slow making is said ([`Pending::say_slow`]): always when a draw
+/// or dispatch asked for it (what a frame can wait for); of the others (the
+/// load's background makings, thousands in a run with a cold cache) the
+/// first 64 and then each power of two.
+fn says_slow(asked: bool) -> bool {
+    static UNASKED: AtomicU64 = AtomicU64::new(0);
+    if asked {
+        return true;
+    }
+    let nth = UNASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    nth <= 64 || nth.is_power_of_two()
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
