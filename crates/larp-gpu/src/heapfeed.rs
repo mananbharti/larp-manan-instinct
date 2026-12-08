@@ -266,8 +266,30 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
+/// Tries of the feed's lock, a pause between, before a thread is put to
+/// sleep for it ([`lock_spun`]): some tens of microseconds, many times what
+/// the lock is held for by an announcement.
+const FEED_SPINS: u32 = 4000;
+
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    lock_spun(&FEED, FEED_SPINS)
+}
+
+/// `lock`, held: tried `spins` times with a pause between before the thread
+/// is put to sleep for it. The feed's lock is held for a fraction of a
+/// microsecond at a time and asked for by every thread of the title's that
+/// records or runs a job, thousands of times a frame: a thread put to sleep
+/// for it pays a wake-up many times the wait it slept through. A poisoned
+/// lock is taken as it is, as before.
+fn lock_spun<T>(lock: &Mutex<T>, spins: u32) -> std::sync::MutexGuard<'_, T> {
+    for _ in 0..spins {
+        match lock.try_lock() {
+            Ok(held) => return held,
+            Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+        }
+    }
+    lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -1832,6 +1854,67 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spun_lock_is_taken_free_held_and_poisoned() {
+        // Free: taken at the first try, and with no tries at all.
+        let lock = Mutex::new(1u32);
+        *lock_spun(&lock, 8) += 1;
+        *lock_spun(&lock, 0) += 1;
+        assert_eq!(*lock_spun(&lock, 8), 3);
+
+        // Held past every try: the thread sleeps for it and gets it.
+        let lock = std::sync::Arc::new(Mutex::new(0u32));
+        let held = lock.lock().unwrap();
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        let waiter = {
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                asked.send(()).unwrap();
+                *lock_spun(&lock, 4) += 1;
+            })
+        };
+        was_asked.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(*held, 0, "nothing is taken past a holder");
+        drop(held);
+        waiter.join().unwrap();
+        assert_eq!(*lock.lock().unwrap(), 1);
+
+        // Poisoned: taken as it is, in a try and in the sleeping wait.
+        let poisoned = lock.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoned.lock().unwrap();
+            panic!("poisons the lock");
+        })
+        .join();
+        assert!(lock.is_poisoned());
+        assert_eq!(*lock_spun(&lock, 8), 1);
+        assert_eq!(*lock_spun(&lock, 0), 1);
+    }
+
+    #[test]
+    fn spun_locks_exclude_each_other() {
+        let lock = std::sync::Arc::new(Mutex::new((0u64, 0u64)));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let lock = lock.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20_000 {
+                        let mut pair = lock_spun(&lock, FEED_SPINS);
+                        // Two stores another holder would come between.
+                        pair.0 += 1;
+                        std::hint::spin_loop();
+                        pair.1 = pair.0;
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*lock.lock().unwrap(), (80_000, 80_000));
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
