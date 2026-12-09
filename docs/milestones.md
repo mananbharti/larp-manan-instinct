@@ -14,7 +14,7 @@ the steady-state value 5 minutes into a drive.
 
 | Milestone | Change | FPS (avg / 1% low) | RAM (resident MB) | Settings |
 |---|---|---|---|---|
-| M1 | main @ 4cca837 | ~29 (his report) | TBD | DLSS + FG 2x, 1080p |
+| M1 | main @ 4cca837 (stock port) | 22-27 native, 48-64 with DLSS + FG 2x (his laptop, measured) | TBD | DLSS + FG 2x, 1080p |
 | M2 | + `cpu-hybrid-hotpaths-rebased` (rebased upstream #394) | TBD | TBD | same |
 | M3 | + `shadow-wide-small-rebased` (rebased upstream #999) | TBD | TBD | same |
 
