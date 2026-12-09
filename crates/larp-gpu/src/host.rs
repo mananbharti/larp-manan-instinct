@@ -1159,13 +1159,17 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
-/// shadows), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
+/// shadows), scaled down when free physical RAM is low: 2,000 ms under
+/// 2 GiB free, 5,000 ms under 4 GiB, 10,000 ms above. `LARP_RAM_IDLE_MS`
+/// sets it outright.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
     const HIGH_MS: u64 = 2_000;
+    if let Some(ms) = ram_idle_override_ms() {
+        return ms;
+    }
     let Some(avail) = avail_phys else {
         return NORMAL_MS;
     };
@@ -1176,6 +1180,26 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     } else {
         NORMAL_MS
     }
+}
+
+/// `LARP_RAM_IDLE_MS`: the idle timeout [`ram_idle_ms`] uses, in place of
+/// the free-RAM table. A number of milliseconds; unset or junk keeps the
+/// table.
+fn ram_idle_override_ms() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let value = std::env::var("LARP_RAM_IDLE_MS").ok();
+        let ms = ram_idle_override_from(value.as_deref());
+        if value.is_some() && ms.is_none() {
+            tracing::warn!(value = ?value, "LARP_RAM_IDLE_MS is not a number of milliseconds: ignored");
+        }
+        ms
+    })
+}
+
+/// `LARP_RAM_IDLE_MS`'s value: the millisecond count it parses to.
+fn ram_idle_override_from(value: Option<&str>) -> Option<u64> {
+    value.and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 /// The least free physical RAM, in MiB, for making new host copies
@@ -19265,6 +19289,18 @@ mod timing_switch_tests {
         } else {
             Err(said)
         }
+    }
+
+    /// `LARP_RAM_IDLE_MS` reads a number of milliseconds; unset or junk is
+    /// no override and the free-RAM table stands.
+    #[test]
+    fn ram_idle_override_reads_its_number() {
+        assert_eq!(super::ram_idle_override_from(Some("2000")), Some(2_000));
+        assert_eq!(super::ram_idle_override_from(Some(" 500 ")), Some(500));
+        assert_eq!(super::ram_idle_override_from(Some("0")), Some(0));
+        assert_eq!(super::ram_idle_override_from(Some("fast")), None);
+        assert_eq!(super::ram_idle_override_from(Some("")), None);
+        assert_eq!(super::ram_idle_override_from(None), None);
     }
 
     /// `LARP_GPU_TIMING=0`, `off`, `false`, `no` and an empty value leave

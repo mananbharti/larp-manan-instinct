@@ -1867,7 +1867,25 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// Logs the title-memory settings once, when the module is registered, so a
+/// run's log says whether `LARP_TITLE_MEMORY` and `LARP_TITLE_LIMIT_MB`
+/// arrived whatever the title asks for later: both were only read inside
+/// [`XMemGetWorkingSetStatistics`], which a title may never call.
+fn log_settings() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mode = std::env::var("LARP_TITLE_MEMORY").ok();
+        let limit = std::env::var("LARP_TITLE_LIMIT_MB").ok();
+        tracing::info!(
+            mode = ?mode,
+            limit_mb = ?limit.as_deref().and_then(limit_mb).map(|cap| cap >> 20),
+            "title memory: the settings this run starts with"
+        );
+    });
+}
+
 pub(crate) fn module() -> HleModule {
+    log_settings();
     larp_gpu::regions::mapped_pages_from(mapped_pages);
     HleModule {
         name: "xmem",
