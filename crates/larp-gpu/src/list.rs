@@ -2980,6 +2980,9 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 mod wait_tests;
 
 #[cfg(test)]
+mod recycle_lifecycle_tests;
+
+#[cfg(test)]
 mod pix_table_tests {
     use super::*;
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list};

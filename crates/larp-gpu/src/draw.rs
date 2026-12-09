@@ -2274,6 +2274,14 @@ impl State {
         self.recycled_clean = false;
     }
 
+    /// (Test seam) What the state carries: its pipeline, how many upload
+    /// blocks it holds, and whether it is parked clean from
+    /// [`Self::clear_for_recycle`].
+    #[cfg(test)]
+    pub(crate) fn test_carry(&self) -> (usize, usize, bool) {
+        (self.pipeline, self.upload_blocks.len(), self.recycled_clean)
+    }
+
     /// Clears this state for `SPARE_STATES` reuse and marks it clean so an
     /// untouched [`Self::reset`] avoids a duplicate [`Self::clear`].
     pub(crate) fn clear_for_recycle(&mut self) {
