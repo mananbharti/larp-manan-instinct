@@ -98,3 +98,16 @@ fn contended_reader_retries_until_the_record_is_published() {
         assert_eq!(reader.join().unwrap(), last);
     });
 }
+
+#[test]
+fn slots_under_a_stripe_count_apart_have_stripes_of_their_own() {
+    let base = 0x1000_0000u64;
+    let of = |slot: u64| std::ptr::from_ref(super::stripe(base + 32 * slot));
+    // (With 64 stripes, slots 64 apart shared one.)
+    for apart in [1, 63, 64, 128, 1024, super::STRIPES as u64 - 1] {
+        assert_ne!(of(0), of(apart), "slots {apart} apart");
+    }
+    // The record's own bytes are all in its slot's stripe.
+    assert_eq!(of(0), std::ptr::from_ref(super::stripe(base + 31)));
+    assert_eq!(of(0), of(super::STRIPES as u64), "the stripes go round");
+}
