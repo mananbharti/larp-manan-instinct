@@ -195,6 +195,10 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    // The copies placed here are bound to shaders as the buffers they
+    // shadow: an eviction of this heap stalls the frame that reads them
+    // (#3789's shape), as it does the alias pool's (`crate::poolheap`).
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
