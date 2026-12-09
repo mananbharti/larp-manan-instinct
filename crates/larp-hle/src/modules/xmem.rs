@@ -255,6 +255,35 @@ fn told(own: Option<usize>, process: usize, title: bool) -> usize {
     own.filter(|_| title).unwrap_or(process)
 }
 
+/// `LARP_TITLE_LIMIT_MB=<megabytes>`: the most the title is told it can
+/// use as `title_limit`, under the console's own. The title budgets its
+/// streaming pools from this figure: a smaller limit on a PC with less
+/// RAM than the console's (13.5 GB on a Series X) keeps the pools in
+/// what the PC has. Unset or not a number: the console's own.
+fn title_limit_cap() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let value = std::env::var("LARP_TITLE_LIMIT_MB").ok();
+        let cap = value.as_deref().and_then(limit_mb);
+        if value.is_some() && cap.is_none() {
+            tracing::warn!(value = ?value, "LARP_TITLE_LIMIT_MB is not a number of megabytes: ignored");
+        }
+        cap
+    })
+}
+
+/// What a value of `LARP_TITLE_LIMIT_MB` asks: `Some(bytes)` for a number
+/// of megabytes, `None` otherwise.
+fn limit_mb(value: &str) -> Option<usize> {
+    value.trim().parse::<usize>().ok()?.checked_mul(MIB)
+}
+
+/// The `title_limit` the title is told: the console's own, or the cap
+/// when one is set under it.
+fn capped_limit(limit: usize, cap: Option<usize>) -> usize {
+    cap.map_or(limit, |cap| limit.min(cap))
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -1792,7 +1821,10 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let own = title.then(title_used).flatten();
     let process = counters.PagefileUsage;
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+        title_limit: capped_limit(
+            gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+            title_limit_cap(),
+        ),
         title_used: told(own, process, title),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
@@ -2035,6 +2067,20 @@ mod tests {
         assert_eq!(told(Some(5), 9, true), 5);
         assert_eq!(told(Some(5), 9, false), 9);
         assert_eq!(told(None, 9, true), 9, "no figure yet: the process'");
+    }
+
+    /// `LARP_TITLE_LIMIT_MB`: a set cap under the console's limit wins;
+    /// above it the console's own stands. The value parses as megabytes
+    /// only.
+    #[test]
+    fn the_title_is_told_a_capped_limit_only_under_the_consoles() {
+        assert_eq!(capped_limit(13_000 << 20, Some(8_192 << 20)), 8_192 << 20);
+        assert_eq!(capped_limit(13_000 << 20, Some(16_000 << 20)), 13_000 << 20);
+        assert_eq!(capped_limit(13_000 << 20, None), 13_000 << 20);
+        assert_eq!(limit_mb("8192"), Some(8_192 << 20));
+        assert_eq!(limit_mb(" 8192 "), Some(8_192 << 20));
+        assert_eq!(limit_mb(""), None);
+        assert_eq!(limit_mb("soon"), None);
     }
 
     /// The release hook serves the title's `VirtualFree` from kernel32,
