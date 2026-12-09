@@ -1715,9 +1715,11 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
+    let waiting_mb = crate::host::retired_waiting_bytes() >> 20;
     tracing::info!(
         "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish \
+         {} ({} MB of them)",
         crate::host::private_resident() >> 20,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
@@ -1725,6 +1727,7 @@ pub(crate) fn memory_line() {
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
+        waiting_mb,
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \

@@ -481,6 +481,21 @@ fn stamp_ready_retirements(
     }
 }
 
+/// The bytes the release queue holds for the card to finish with
+/// ([`retire_release`]'s sizes), for the memory line: what a peak's backlog
+/// amounts to. Read once a minute, under the queue's own lock; the entries
+/// still in flight ([`retire_release`]'s own window) are not counted, so a
+/// figure is a floor. Nothing here can fail: the sizes were given when the
+/// objects were queued.
+pub(crate) fn retired_waiting_bytes() -> u64 {
+    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+    release
+        .values()
+        .flat_map(|entries| entries.iter())
+        .map(|entry| entry.1 as u64)
+        .sum()
+}
+
 /// Host submissions started so far, and the number up to which they have
 /// finished: what is noted at the first is read by no list the card may
 /// still run once the second has reached it.
