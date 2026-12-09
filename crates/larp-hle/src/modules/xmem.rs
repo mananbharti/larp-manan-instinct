@@ -268,6 +268,7 @@ fn title_limit_cap() -> Option<usize> {
         if value.is_some() && cap.is_none() {
             tracing::warn!(value = ?value, "LARP_TITLE_LIMIT_MB is not a number of megabytes: ignored");
         }
+        tracing::info!(cap_mb = ?cap.map(|cap| cap >> 20), "title memory: the limit the title is told (LARP_TITLE_LIMIT_MB, unset is the console's own)");
         cap
     })
 }
