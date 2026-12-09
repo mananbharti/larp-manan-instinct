@@ -220,6 +220,19 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
+/// The residency priority of an alias-pool heap by its number: heap 0 is
+/// laid out for render targets and depth-stencil textures
+/// (`D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES`, or every kind when the
+/// host makes one heap), the rest for the other shader-written textures
+/// and the pass buffers (`crate::residency`).
+const fn heap_priority(n: usize) -> crate::residency::Priority {
+    if n == 0 {
+        crate::residency::Priority::Critical
+    } else {
+        crate::residency::Priority::Elevated
+    }
+}
+
 fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Flags)
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
@@ -405,6 +418,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        // The frame's render targets and pass resources live in these heaps:
+        // their eviction is a stall of the whole frame, not of one stream
+        // (the 512 MiB aliased allocation VidMm paged out in #3789). Heap 0
+        // holds the render targets and depth twins, the rest the
+        // shader-written textures and pass buffers; one heap holds all.
+        crate::residency::set_heap(&host.device, &heap, heap_priority(n));
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -487,4 +506,16 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heap_priority;
+
+    #[test]
+    fn heap_zero_with_the_render_targets_is_critical_the_rest_elevated() {
+        assert_eq!(heap_priority(0), crate::residency::Priority::Critical);
+        assert_eq!(heap_priority(1), crate::residency::Priority::Elevated);
+        assert_eq!(heap_priority(2), crate::residency::Priority::Elevated);
+    }
 }
