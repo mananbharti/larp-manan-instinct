@@ -98,6 +98,9 @@ pub(crate) struct Shadow {
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
+    /// Whether the title's shaders have written this copy at least once
+    /// (counted in [`WRITTEN`]).
+    written: std::sync::atomic::AtomicBool,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
@@ -1438,6 +1441,11 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 
 /// Host copies alive (also those only a list, a descriptor pass or a
 /// snapshot still holds) and the bytes of title memory they copy.
+/// Copies the title's shaders have written at least once, and their bytes
+/// ([`Shadow::mark_written`]): the write share of the host copies of title
+/// memory, against [`LIVE`].
+pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Of them, copies of memory the GPU owns ([`Shadow::owned`]): how many,
@@ -1505,6 +1513,10 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.written.load(Ordering::Relaxed) {
+            WRITTEN[0].fetch_sub(1, Ordering::Relaxed);
+            WRITTEN[1].fetch_sub(self.len, Ordering::Relaxed);
+        }
         let window = self.window;
         if self.mapped {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
@@ -1717,12 +1729,15 @@ pub(crate) fn memory_line() {
     let waiting = crate::host::retired_waiting();
     let waiting_mb = crate::host::retired_waiting_bytes() >> 20;
     tracing::info!(
-        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
+        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB ({} of them written, \
+         {} MB); placed textures kept \
          {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish \
          {} ({} MB of them)",
         crate::host::private_resident() >> 20,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
+        WRITTEN[0].load(Ordering::Relaxed),
+        WRITTEN[1].load(Ordering::Relaxed) >> 20,
         crate::resource::placed_textures(),
         kept >> 20,
         started.saturating_sub(finished),
@@ -1998,6 +2013,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
+            written: std::sync::atomic::AtomicBool::new(false),
             window: false,
             mapped: false,
             owned: false,
@@ -2314,10 +2330,20 @@ impl Shadow {
     /// under 1 MB a frame took the snapshots from 2.3 ms (a run that had no
     /// such ranges) to 26-120 ms, 62% of the submitting thread (a run's
     /// profile: `copy_jobs` in `take_snapshots`, the loads of the copy).
+    /// Notes that the title's shaders write this copy, once: the write share
+    /// the memory line reports ([`WRITTEN`]). Nothing depends on it.
+    fn mark_written(&self) {
+        if !self.written.swap(true, Ordering::Relaxed) {
+            WRITTEN[0].fetch_add(1, Ordering::Relaxed);
+            WRITTEN[1].fetch_add(self.len, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn closing(&self, address: usize, len: usize) {
         if self.owned {
             return;
         }
+        self.mark_written();
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
@@ -2340,6 +2366,7 @@ impl Shadow {
         if self.owned {
             return;
         }
+        self.mark_written();
         if self.mapped {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
