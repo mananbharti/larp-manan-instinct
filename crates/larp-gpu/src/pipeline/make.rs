@@ -186,7 +186,7 @@ impl Pending {
             warmed = self.warmed.load(Ordering::Relaxed),
             drawn_before = !compute && drawn_before(&self.key),
             kept_drawn = !compute && keep_drawn_pipeline(&self.key),
-            commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            memory_pressure_low = DRAWN_MEMORY_PRESSURE_LOW.load(Ordering::Relaxed),
             holding = holding_input(),
             frame = crate::frame::current(),
             "pipeline: slow creation"
